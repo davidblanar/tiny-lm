@@ -1,0 +1,1 @@
+A hand-crafted implementation of a tiny language model.
