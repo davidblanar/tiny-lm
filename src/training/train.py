@@ -133,11 +133,3 @@ class Model(nn.Module):
         B, T, C = logits.shape
         logits = logits.view(B * T, C)
         return logits
-
-
-torch.manual_seed(42)
-np.random.seed(42)
-
-tokenizer = Tokenizer.load('../data/tokenizer/tokenizer.json')
-config = Config(vocab_size=tokenizer.vocab_size)
-device = torch.device('cpu')
