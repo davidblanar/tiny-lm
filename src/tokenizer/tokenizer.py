@@ -11,11 +11,18 @@ N_BYTES = 256
 
 
 class Tokenizer:
+    # Special token strings. The order in self.specials determines their IDs,
+    # so changing it invalidates saved tokenizers and encoded data.
+    EOT = '<|endoftext|>'
+    PROMPT = '<|prompt|>'
+    STORY = '<|story|>'
+    PAD = '<|pad|>'
+
     def __init__(self, vocab_size):
         self.vocab_size = vocab_size # Desired vocabulary size
         self.pat = re.compile(r"""'s|'t|'re|'ve|'m|'ll|'d| ?\p{L}+| ?\p{N}+| ?[^\s\p{L}\p{N}]+|\s+(?!\S)|\s+""")
         # Reserve special tokens
-        self.specials = ['<|endoftext|>', '<|prompt|>', '<|story|>', '<|pad|>']
+        self.specials = [self.EOT, self.PROMPT, self.STORY, self.PAD]
         self.n_specials = len(self.specials)
         special_tok = {}
         for i, item in enumerate(self.specials):
@@ -34,6 +41,22 @@ class Tokenizer:
         self.merges_inv = {}
         self.vocab = {}
         self.logger = logger
+
+    @property
+    def eot_id(self):
+        return self.special_tok[self.EOT]
+
+    @property
+    def prompt_id(self):
+        return self.special_tok[self.PROMPT]
+
+    @property
+    def story_id(self):
+        return self.special_tok[self.STORY]
+
+    @property
+    def pad_id(self):
+        return self.special_tok[self.PAD]
 
     def train(self, txt):
         self.logger.info('Training...')
