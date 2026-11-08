@@ -1,11 +1,7 @@
 from dataclasses import dataclass
-import numpy as np
 import torch
 from torch import nn
 import torch.nn.functional as F
-
-from src.training.data import get_batch
-from src.tokenizer.tokenizer import Tokenizer
 
 
 @dataclass
