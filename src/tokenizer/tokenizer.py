@@ -1,12 +1,12 @@
 import regex as re
 from collections import Counter
 import json
-import logging
+from src.logger import get_logger
 from pathlib import Path
 from functools import lru_cache
 
 
-logger = logging.getLogger(__name__)
+logger = get_logger(__name__)
 N_BYTES = 256
 
 
