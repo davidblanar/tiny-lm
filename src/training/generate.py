@@ -8,10 +8,11 @@ class Generator:
         self.model = model
         self.tokenizer = tokenizer
 
-    def generate(self, input_, max_len=None):
+    def generate(self, input_, max_len=None, device=None):
         tokens = self.tokenizer.encode(input_)
         tokens = torch.tensor(tokens).view(1, len(tokens))
-        # torch.manual_seed(42)
+        if device is not None:
+            tokens = tokens.to(device)
         with torch.no_grad():
             while True:
                 # We only keep the last context_len tokens, re-cropped every step

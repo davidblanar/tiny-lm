@@ -1,4 +1,4 @@
-from dataclasses import dataclass
+from dataclasses import dataclass, asdict
 import math
 import torch
 from torch import nn
@@ -18,11 +18,15 @@ class Config:
     dropout: float = 0.0
     weight_decay: float = 0.1
 
+    def dict(self):
+        return asdict(self)
+
 
 class Attention(nn.Module):
     """Scaled dot-product attention"""
     def __init__(self, config):
         super().__init__()
+        self.config = config
         head_size = config.embed_dim // config.n_heads
         self.key = nn.Linear(config.embed_dim, head_size, bias=False)
         self.query = nn.Linear(config.embed_dim, head_size, bias=False)
@@ -78,7 +82,7 @@ class FFN(nn.Module):
         nn.init.normal_(linear2.weight, mean=0.0, std=0.02)
         self.ffn = nn.Sequential(
             linear1,
-            nn.GELU(),
+            nn.GELU(approximate='tanh'),
             linear2,
             nn.Dropout(config.dropout)
         )
@@ -107,9 +111,10 @@ class Block(nn.Module):
 
 
 class Model(nn.Module):
-    def __init__(self, config):
+    def __init__(self, config, device):
         super().__init__()
         self.config = config
+        self.device = device
         self.tok_embed = nn.Embedding(config.vocab_size, config.embed_dim)
         self.pos_embed = nn.Embedding(config.context_len, config.embed_dim)
         self.blocks = nn.ModuleList([Block(config) for _ in range(config.n_layers)])
@@ -122,7 +127,7 @@ class Model(nn.Module):
 
     def forward(self, x):
         B, T = x.shape
-        pos_emb = self.pos_embed(torch.arange(T)) # (T, embed_dim)
+        pos_emb = self.pos_embed(torch.arange(T).to(self.device)) # (T, embed_dim)
         tok_emb = self.tok_embed(x) # (B, T, embed_dim)
         out = pos_emb + tok_emb # (T, embed_dim) + (B, T, embed_dim) = (B, T, embed_dim) (broadcasting)
         for block in self.blocks:
