@@ -29,10 +29,10 @@ class Config:
     define the model.
     """
     vocab_size: int = 4096
-    context_len: int = 256
-    n_layers: int = 6
-    n_heads: int = 6
-    embed_dim: int = 384
+    context_len: int = 512
+    n_layers: int = 8
+    n_heads: int = 8
+    embed_dim: int = 512
     batch_size: int = 64
     dropout: float = 0.0
     weight_decay: float = 0.1
@@ -319,6 +319,20 @@ def empty_device_cache(device):
         torch.cuda.empty_cache()
 
 
+def compile_model(model, device):
+    """torch.compile, with a workaround for the MPS (Metal) backend.
+
+    Metal kernels can bind at most 31 buffers. Without a cap, Inductor fuses ops
+    into kernels with more inputs than that on bigger models (e.g. 8 layers x 8
+    heads), and the generated kernel fails to compile with
+    "no 'buffer' resource location available". 24 leaves headroom for the outputs
+    and the error buffer Inductor adds to every kernel.
+    """
+    if device.type == 'mps':
+        torch._inductor.config.max_fusion_unique_io_buffers = 24
+    return torch.compile(model)
+
+
 def count_params(config):
     """Number of parameters of a model with this config (built on the CPU, not kept)"""
     model = Model(config, torch.device('cpu'))
@@ -380,7 +394,7 @@ def benchmark_step_time(config, train_config, device, n_steps=300, n_warmup_step
     num_params = sum(p.numel() for p in model.parameters())
     optimizer, scheduler = build_optimizer(model, train_config, n_warmup_steps + n_steps)
     if train_config.compile:
-        model = torch.compile(model)
+        model = compile_model(model, device)
     logger.info(f'Benchmarking {num_params / 1e6:.2f}M params: '
                 f'{n_warmup_steps} warm-up + {n_steps} timed steps...')
 
@@ -487,7 +501,7 @@ def train(config, train_config, device, logger=None):
         del state
     raw_model = model
     if train_config.compile:
-        model = torch.compile(model)
+        model = compile_model(model, device)
 
     train_fp, val_fp = open_memmaps(train_config)
     generator = Generator(config=config, model=model, tokenizer=tokenizer)
