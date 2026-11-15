@@ -421,7 +421,7 @@ def benchmark_step_time(config, train_config, device, n_steps=300, n_warmup_step
     return step_time
 
 
-def estimate_training_time(config, train_config, step_time, safety_factor=1.5, logger=None):
+def estimate_training_time(config, train_config, step_time, safety_factor=1.0, logger=None):
     """Rough wall-clock estimate of a full run, in hours.
 
     Includes the periodic evaluation (2 * n_eval_steps forward passes every
