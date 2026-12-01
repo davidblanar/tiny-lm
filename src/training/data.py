@@ -42,7 +42,7 @@ class Sampler:
     The last partial batch of each epoch is dropped.
     """
     def __init__(self, fp_tok, fp_ofs, fp_st, shuffle, batch_size, max_batch_len, pad_id,
-                 ignore_index=-100, nearest_multiple=64, seed=None, device=None):
+                 ignore_index=-100, nearest_multiple=128, seed=None, device=None):
         self.fp_tok = fp_tok
         self.fp_ofs = fp_ofs
         self.fp_st = fp_st
