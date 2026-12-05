@@ -1,4 +1,5 @@
 from dataclasses import dataclass, asdict, replace
+import json
 from pathlib import Path
 from time import time
 import math
@@ -76,8 +77,39 @@ def checkpoint_path_for(config, train_config):
     so changing the model size doesn't accidentally resume a different model."""
     if train_config.checkpoint_path is not None:
         return Path(train_config.checkpoint_path)
-    name = f'checkpoint-{config.n_layers}l-{config.n_heads}h-{config.embed_dim}d-{config.context_len}ctx.pt'
-    return DATA_DIR / 'checkpoints' / name
+    name = f'checkpoint-{config.n_layers}l-{config.n_heads}h-{config.embed_dim}d-{config.context_len}ctx'
+    if config.rotary:
+        # Rotary and learned positional embeddings are different models, keep them apart.
+        # No suffix for learned, so existing checkpoints keep their names.
+        name += '-rope'
+    return DATA_DIR / 'checkpoints' / f'{name}.pt'
+
+
+def losses_path_for(checkpoint_path):
+    """Loss history file stored next to a checkpoint: checkpoint-x.pt -> checkpoint-x-losses.json"""
+    checkpoint_path = Path(checkpoint_path)
+    return checkpoint_path.with_name(f'{checkpoint_path.stem}-losses.json')
+
+
+def load_losses(checkpoint_path):
+    """Loss history of a run, or None if it has none. Keys:
+    train_losses - per-step training loss, index i -> step i (empty if it wasn't recorded)
+    eval_steps, eval_train_losses, val_losses - losses estimated by evaluate() at eval steps"""
+    path = losses_path_for(checkpoint_path)
+    if not path.is_file():
+        return None
+    with open(path) as f:
+        return json.load(f)
+
+
+def save_losses(checkpoint_path, losses):
+    path = losses_path_for(checkpoint_path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    # Write to a temp file and rename, so an interrupted write can't corrupt the history
+    tmp = path.with_suffix('.json.tmp')
+    with open(tmp, 'w') as f:
+        json.dump(losses, f)
+    tmp.replace(path)
 
 
 class Attention(nn.Module):
@@ -515,7 +547,9 @@ def train(config, train_config, device, logger=None):
     if train_config.resume and checkpoint_path.is_file():
         logger.info(f'Loading previous checkpoint {checkpoint_path}...')
         state = torch.load(checkpoint_path, map_location=device)
-        if state['config'] != config.dict():
+        # Rebuild through Config so checkpoints saved before a field existed (e.g. rotary)
+        # get that field's default, instead of failing the comparison on the missing key
+        if Config(**state['config']).dict() != config.dict():
             raise ValueError(f'Checkpoint config {state["config"]} does not match the requested '
                              f'config {config.dict()}. Use a different checkpoint_path or delete it.')
         start_step = state['step']
@@ -555,6 +589,15 @@ def train(config, train_config, device, logger=None):
     # Val loss is only computed at eval steps (evaluate() already syncs), so plain lists are fine
     val_steps = []
     val_losses = []
+    # Full loss history across resumes, saved to a JSON file next to the checkpoint at every eval.
+    # On resume, drop anything recorded after the checkpoint's step: those steps get re-run.
+    history = load_losses(checkpoint_path) if start_step > 0 else None
+    if history is None:
+        history = {'train_losses': [], 'eval_steps': [], 'eval_train_losses': [], 'val_losses': []}
+    history['train_losses'] = history['train_losses'][:start_step]
+    keep = [i for i, s in enumerate(history['eval_steps']) if s < start_step]
+    for key in ('eval_steps', 'eval_train_losses', 'val_losses'):
+        history[key] = [history[key][i] for i in keep]
 
     for step in range(start_step, n_steps):
         if window_start is None:
@@ -581,6 +624,14 @@ def train(config, train_config, device, logger=None):
                                             n_eval_steps=train_config.n_eval_steps, device=device)
             val_steps.append(step)
             val_losses.append(float(val_loss))
+            # evaluate() has already synced, so copying the losses so far to the CPU is cheap.
+            # Saved at every eval (not only on improvement), so the history covers the whole run.
+            history['train_losses'] = (history['train_losses'][:start_step]
+                                       + train_losses[:step - start_step + 1].tolist())
+            history['eval_steps'].append(step)
+            history['eval_train_losses'].append(float(train_loss))
+            history['val_losses'].append(float(val_loss))
+            save_losses(checkpoint_path, history)
             logger.info(f'Step {step} | train_loss {train_loss:.4f} | val_loss {val_loss:.4f} | '
                         f'grad norm {norm.item():.4f} | step time {step_time * 1000:.1f}ms | '
                         f'tok/s {tok_per_sec:.0f}')
