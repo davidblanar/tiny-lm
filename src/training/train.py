@@ -36,6 +36,7 @@ class Config:
     batch_size: int = 64
     dropout: float = 0.0
     weight_decay: float = 0.1
+    rotary: bool = False
 
     def dict(self):
         return asdict(self)
@@ -85,6 +86,7 @@ class Attention(nn.Module):
         super().__init__()
         self.config = config
         head_size = config.embed_dim // config.n_heads
+        self.head_size = head_size
         self.key = nn.Linear(config.embed_dim, head_size, bias=False)
         self.query = nn.Linear(config.embed_dim, head_size, bias=False)
         self.value = nn.Linear(config.embed_dim, head_size, bias=False)
@@ -96,12 +98,30 @@ class Attention(nn.Module):
 
         self.scale_factor = torch.sqrt(torch.tensor(head_size))
         self.register_buffer('mask', torch.ones((config.context_len, config.context_len)).tril())
+        if config.rotary:
+            # Positions m = 0..context_len-1, along the sequence axis: (1, context_len, 1)
+            m = torch.arange(config.context_len).view(1, config.context_len, 1)
+            # theta_i = 10000^(-2(i-1)/d), one per pair of channels
+            i = torch.arange(self.head_size / 2) # Equal to (i - 1) in the paper
+            theta = 10000 ** (-2 * i / self.head_size)
+            # Repeat so both channels of a pair share an angle: [a, b] -> [a, a, b, b], shape (1, 1, head_size)
+            theta = theta.repeat_interleave(2).view(1, 1, self.head_size)
+            # Angles m * theta_i for every position and channel: (1, context_len, head_size).
+            # They don't depend on the input, so cos/sin are computed once here, in float32
+            # (bf16 loses precision at large positions). Non-persistent: they're derived from
+            # the config, so there's no need to store them in checkpoints.
+            angles = m * theta
+            self.register_buffer('rotary_cos', torch.cos(angles), persistent=False)
+            self.register_buffer('rotary_sin', torch.sin(angles), persistent=False)
 
     def forward(self, x):
         B, T, C = x.shape
         k = self.key(x)
         q = self.query(x)
         v = self.value(x)
+        if self.config.rotary:
+            k = self._rotary_embedding(k)
+            q = self._rotary_embedding(q)
         out = q @ k.transpose(-2, -1) / self.scale_factor
         # Slice the mask to [:T, :T], otherwise this breaks when a shorter
         # input than context_len is fed in, such as during generation.
@@ -110,6 +130,19 @@ class Attention(nn.Module):
         out = self.dropout(out)
         out = out @ v
         return out
+
+    def _rotary_embedding(self, x):
+        B, T, C = x.shape
+        # Match x's device and dtype, so this follows model.to() and works under bf16/autocast
+        x2 = torch.empty_like(x)
+        x2[:, :, ::2] = -x[:, :, 1::2]
+        x2[:, :, 1::2] = x[:, :, ::2]
+        # Slice to the incoming sequence length, and cast to x's dtype so the
+        # result isn't promoted to float32 (no-op when x is already float32)
+        cos = self.rotary_cos[:, :T].to(x.dtype)
+        sin = self.rotary_sin[:, :T].to(x.dtype)
+        # Apply rotation (equation 34)
+        return x * cos + x2 * sin
 
 
 class MHA(nn.Module):
@@ -173,20 +206,27 @@ class Model(nn.Module):
         self.config = config
         self.device = device
         self.tok_embed = nn.Embedding(config.vocab_size, config.embed_dim)
-        self.pos_embed = nn.Embedding(config.context_len, config.embed_dim)
+        if not config.rotary:
+            self.pos_embed = nn.Embedding(config.context_len, config.embed_dim)
         self.blocks = nn.ModuleList([Block(config) for _ in range(config.n_layers)])
         self.ln = nn.LayerNorm(config.embed_dim)
         # Init weights to N(0, 0.02). This helps bring the initial loss of the untrained
         # model down, so we don't spend hundreds of iterations just fighting
         # the randomly initialized weights. Also applied to linear layers.
         nn.init.normal_(self.tok_embed.weight, mean=0.0, std=0.02)
-        nn.init.normal_(self.pos_embed.weight, mean=0.0, std=0.02)
+        if not config.rotary:
+            nn.init.normal_(self.pos_embed.weight, mean=0.0, std=0.02)
 
     def forward(self, x):
         B, T = x.shape
-        pos_emb = self.pos_embed(torch.arange(T).to(self.device)) # (T, embed_dim)
         tok_emb = self.tok_embed(x) # (B, T, embed_dim)
-        out = pos_emb + tok_emb # (T, embed_dim) + (B, T, embed_dim) = (B, T, embed_dim) (broadcasting)
+        if self.config.rotary:
+            # We will apply rotary positional embeddings, so no learned positional embeddings
+            out = tok_emb
+        else:
+            # Apply original learned positional embeddings
+            pos_emb = self.pos_embed(torch.arange(T).to(self.device)) # (T, embed_dim)
+            out = pos_emb + tok_emb # (T, embed_dim) + (B, T, embed_dim) = (B, T, embed_dim) (broadcasting) 
         for block in self.blocks:
             out = block(out) # (B, T, embed_dim)
         # Weight tying - token embedding weights are reused
