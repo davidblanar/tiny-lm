@@ -215,13 +215,10 @@ class FusedMHA(nn.Module):
         super().__init__()
         self.config = config
         self.head_size = config.embed_dim // config.n_heads
-        # Fused attention heads. Instead of 3 * n_heads linear layers that are C x C//n_heads
-        # (a key, query and value layer per head), we get 1 layer that's C x 3C, computing keys,
-        # queries and values for all heads at once.
-        # We then use reshaping, splitting and merging in order to perform
-        # the same mathematical operation as the separate heads.
-        # This is faster because it allows better utilization of the GPU and avoids
-        # the slow looping over the heads in Python.
+        # NaiveMHA has a key, query and value layer per head: 3 * n_heads layers that are C x C//n_heads.
+        # Stacked together they form this one C x 3C layer, and forward() reshapes its output so each
+        # head gets its own slice. It's the same math, but a few large ops instead of many small ones,
+        # which uses the GPU much better and avoids looping over the heads in Python.
         self.qkv = nn.Linear(config.embed_dim, 3 * config.embed_dim, bias=False)
         self.proj = nn.Linear(config.embed_dim, config.embed_dim)
         nn.init.normal_(self.qkv.weight, mean=0.0, std=0.02)
@@ -246,45 +243,57 @@ class FusedMHA(nn.Module):
             self.register_buffer('rotary_cos', torch.cos(angles), persistent=False)
             self.register_buffer('rotary_sin', torch.sin(angles), persistent=False)
 
-    def forward(self, x):
+    def forward(self, x, layer_cache=None, start=0):
+        # x holds T tokens at positions start..start+T-1. Without a cache, start is 0 and x is the
+        # whole sequence. With one, the keys and values of positions before start come from layer_cache.
         B, T, C = x.shape
+        assert start + T <= self.config.context_len, "Cache overflow"
         qkv = self.qkv(x) # (B, T, 3C)
         q, k, v = qkv.split(C, dim=-1) # Each (B, T, C)
-        q = q.view(B, T, self.config.n_heads, self.head_size) # (B, T, n_heads, head_size)
-        q = q.transpose(1, 2) # (B, n_heads, T, head_size)
+        # Split the channels into heads and move the heads next to the batch dim, so everything
+        # below runs on all heads at once: (B, T, C) -> (B, T, n_heads, head_size) -> (B, n_heads, T, head_size)
+        q = q.view(B, T, self.config.n_heads, self.head_size).transpose(1, 2)
         k = k.view(B, T, self.config.n_heads, self.head_size).transpose(1, 2)
         v = v.view(B, T, self.config.n_heads, self.head_size).transpose(1, 2)
-        # Rest of the stuff broadcasts to the correct shape.
         if self.config.rotary:
-            k = self._rotary_embedding(k)
-            q = self._rotary_embedding(q)
-        out = q @ k.transpose(-2, -1) / self.scale_factor # (B, n_heads, T, T)
-        # Slice the mask to [:T, :T], otherwise this breaks when a shorter
-        # input than context_len is fed in, such as during generation.
-        out = out.masked_fill(self.mask[:T, :T] == 0, float('-inf'))
+            # Rotate by the tokens' actual positions, which only start at 0 without a cache
+            k = self._rotary_embedding(k, start=start)
+            q = self._rotary_embedding(q, start=start)
+        if layer_cache is not None:
+            # Store the new keys and values, then attend over all positions so far.
+            # Keys are stored already rotated. That stays correct, because a token's rotation
+            # only depends on its position, and that never changes.
+            layer_cache.k[:, :, start:start + T] = k
+            layer_cache.v[:, :, start:start + T] = v
+            k = layer_cache.k[:, :, :start + T]
+            v = layer_cache.v[:, :, :start + T]
+        out = q @ k.transpose(-2, -1) / self.scale_factor # (B, n_heads, T, start + T)
+        # Rows are the queries of positions start..start+T-1, columns the keys of positions 0..start+T-1,
+        # so the causal mask is sliced the same way. Without a cache this is [:T, :T], and for
+        # a single decoded token it's one row of all ones.
+        out = out.masked_fill(self.mask[start:start + T, :start + T] == 0, float('-inf'))
         out = F.softmax(out, dim=-1)
         out = self.dropout(out)
         out = out @ v # (B, n_heads, T, head_size)
-        # Reshape back to (B, T, C). This is equivalent to torch.concat()
-        # in the naive implementation.
+        # Put the heads back side by side: (B, T, C). Same layout as torch.concat() over
+        # the heads in NaiveMHA, so proj sees the channels in the same order.
         out = out.transpose(1, 2).contiguous().view(B, T, C)
-        # Apply projection layer.
         out = self.proj(out)
         out = self.dropout(out)
         return out
 
-    def _rotary_embedding(self, x):
+    def _rotary_embedding(self, x, start=0):
         # x is (B, n_heads, T, head_size) here, so take T from the second to last dim
         T = x.shape[-2]
         # Match x's device and dtype, so this follows model.to() and works under bf16/autocast
         x2 = torch.empty_like(x)
         x2[..., ::2] = -x[..., 1::2]
         x2[..., 1::2] = x[..., ::2]
-        # Slice to the incoming sequence length, and cast to x's dtype so the
+        # Slice to the tokens' positions, and cast to x's dtype so the
         # result isn't promoted to float32 (no-op when x is already float32).
         # (1, T, head_size) broadcasts over the batch and head dims.
-        cos = self.rotary_cos[:, :T].to(x.dtype)
-        sin = self.rotary_sin[:, :T].to(x.dtype)
+        cos = self.rotary_cos[:, start:start + T].to(x.dtype)
+        sin = self.rotary_sin[:, start:start + T].to(x.dtype)
         # Apply rotation (equation 34)
         return x * cos + x2 * sin
 
@@ -322,9 +331,16 @@ class Block(nn.Module):
         self.ffn = FFN(config)
         self.ln2 = nn.LayerNorm(config.embed_dim)
 
-    def forward(self, x):
+    def forward(self, x, layer_cache=None, start=0):
         # This is a GPT-2 style pre-norm. The original AIAYN paper uses post-norm.
-        x = x + self.mha(self.ln1(x))
+        if isinstance(self.mha, FusedMHA):
+            attn = self.mha(self.ln1(x), layer_cache=layer_cache, start=start)
+        else:
+            # The naive layers are a readable reference only, and don't support the KV cache
+            if layer_cache is not None or start != 0:
+                raise ValueError('The KV cache requires fused attention (config.fused_attention=True)')
+            attn = self.mha(self.ln1(x))
+        x = x + attn
         x = x + self.ffn(self.ln2(x))
         return x
 
@@ -346,20 +362,32 @@ class Model(nn.Module):
         if not config.rotary:
             nn.init.normal_(self.pos_embed.weight, mean=0.0, std=0.02)
 
-    def forward(self, x):
+    def forward(self, x, cache=None):
+        """
+        x: (B, T) token ids. With a KV cache (fused attention only), x holds just the new tokens,
+        which continue from position cache.pos. Returns logits for x's positions: (B * T, vocab_size).
+        """
         B, T = x.shape
         tok_emb = self.tok_embed(x) # (B, T, embed_dim)
+        # Position of the first token in x. Everything before it is already in the cache.
+        start = cache.pos if cache is not None else 0
         if self.config.rotary:
-            # We will apply rotary positional embeddings, so no learned positional embeddings
+            # Positions are applied inside attention, by rotating the queries and keys
             out = tok_emb
         else:
-            # Apply original learned positional embeddings
-            pos_emb = self.pos_embed(torch.arange(T).to(self.device)) # (T, embed_dim)
-            out = pos_emb + tok_emb # (T, embed_dim) + (B, T, embed_dim) = (B, T, embed_dim) (broadcasting) 
-        for block in self.blocks:
-            out = block(out) # (B, T, embed_dim)
-        # Weight tying - token embedding weights are reused
+            # Learned positional embeddings of positions start..start+T-1
+            pos_emb = self.pos_embed(torch.arange(start, start + T, device=self.device)) # (T, embed_dim)
+            out = pos_emb + tok_emb # (T, embed_dim) + (B, T, embed_dim) = (B, T, embed_dim) (broadcasting)
+        for i, block in enumerate(self.blocks):
+            # Each layer keeps its own keys and values
+            layer_cache = cache[i] if cache is not None else None
+            out = block(out, layer_cache=layer_cache, start=start) # (B, T, embed_dim)
+        if cache is not None:
+            # Every layer has now written positions start..start+T-1, so advance once, by T
+            # (T is the prompt length during prefill, 1 during decoding)
+            cache.pos += T
         out = self.ln(out)
+        # Weight tying - the token embedding weights are reused as the output layer
         logits = out @ self.tok_embed.weight.T # (B, T, vocab_size)
         B, T, C = logits.shape
         logits = logits.view(B * T, C)

@@ -1,6 +1,8 @@
 import torch
 import torch.nn.functional as F
 
+from src.training.cache import KVCache
+
 
 class Generator:
     def __init__(self, config, model, tokenizer):
@@ -17,12 +19,34 @@ class Generator:
         tokens = torch.tensor(tokens).view(1, len(tokens))
         if device is not None:
             tokens = tokens.to(device)
+        # The KV cache is only supported with fused attention. Naive models re-run the whole window every step.
+        use_cache = self.config.fused_attention
+        # During training self.model is torch.compile'd. With a cache, the input length and the attended
+        # positions change every step, which would make it recompile over and over, so the cache path
+        # uses the plain model underneath (_orig_mod).
+        model = getattr(self.model, '_orig_mod', self.model)
+        cache = None
         with torch.no_grad():
             while True:
-                # We only keep the last context_len tokens, re-cropped every step
-                # so the model sees the tokens it has generated so far.
-                cropped = tokens[:, -self.config.context_len:]
-                logits = self.model(cropped)
+                if not use_cache:
+                    # We only keep the last context_len tokens, re-cropped every step
+                    # so the model sees the tokens it has generated so far.
+                    cropped = tokens[:, -self.config.context_len:]
+                    logits = self.model(cropped)
+                elif cache is None or cache.pos == self.config.context_len:
+                    # Prefill: run the prompt through once to fill the cache.
+                    # The cache can't slide like the window above: once the oldest token drops out,
+                    # every cached position is off by one (learned positions), and the deeper layers' keys
+                    # and values still carry information from the dropped token. So when the cache is full,
+                    # we start a new one from the last half of the window and keep decoding from there.
+                    # This costs one full forward pass every context_len // 2 tokens.
+                    keep = self.config.context_len if cache is None else self.config.context_len // 2
+                    param = next(model.parameters())
+                    cache = KVCache(self.config, batch_size=1, device=param.device, dtype=param.dtype)
+                    logits = model(tokens[:, -keep:], cache=cache)
+                else:
+                    # Decode: only the newest token goes through the model, everything before it is cached
+                    logits = model(tokens[:, -1:], cache=cache)
                 # We only want to focus on the last prediction in the sequence.
                 # This gives us the probabilities of what comes next after the current
                 # sequence end.
