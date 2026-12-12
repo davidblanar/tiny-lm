@@ -38,6 +38,7 @@ class Config:
     dropout: float = 0.0
     weight_decay: float = 0.1
     rotary: bool = False
+    fused_attention: bool = False
 
     def dict(self):
         return asdict(self)
@@ -82,6 +83,11 @@ def checkpoint_path_for(config, train_config):
         # Rotary and learned positional embeddings are different models, keep them apart.
         # No suffix for learned, so existing checkpoints keep their names.
         name += '-rope'
+    if config.fused_attention:
+        # Fused attention stores its weights under different keys, so its checkpoints
+        # can't be resumed into a naive model or vice versa. No suffix for naive, so
+        # existing checkpoints keep their names.
+        name += '-fused'
     return DATA_DIR / 'checkpoints' / f'{name}.pt'
 
 
@@ -112,8 +118,11 @@ def save_losses(checkpoint_path, losses):
     tmp.replace(path)
 
 
-class Attention(nn.Module):
-    """Scaled dot-product attention"""
+class NaiveAttention(nn.Module):
+    """
+    Scaled dot-product attention.
+    Naive implementation - readable per-head reference. See FusedMHA for the fast version.
+    """
     def __init__(self, config):
         super().__init__()
         self.config = config
@@ -167,8 +176,8 @@ class Attention(nn.Module):
         B, T, C = x.shape
         # Match x's device and dtype, so this follows model.to() and works under bf16/autocast
         x2 = torch.empty_like(x)
-        x2[:, :, ::2] = -x[:, :, 1::2]
-        x2[:, :, 1::2] = x[:, :, ::2]
+        x2[..., ::2] = -x[..., 1::2]
+        x2[..., 1::2] = x[..., ::2]
         # Slice to the incoming sequence length, and cast to x's dtype so the
         # result isn't promoted to float32 (no-op when x is already float32)
         cos = self.rotary_cos[:, :T].to(x.dtype)
@@ -177,11 +186,14 @@ class Attention(nn.Module):
         return x * cos + x2 * sin
 
 
-class MHA(nn.Module):
-    """Multi-head attention"""
+class NaiveMHA(nn.Module):
+    """
+    Multi-head attention.
+    Naive implementation - readable per-head reference. See FusedMHA for the fast version.
+    """
     def __init__(self, config):
         super().__init__()
-        self.heads = nn.ModuleList([Attention(config) for _ in range(config.n_heads)])
+        self.heads = nn.ModuleList([NaiveAttention(config) for _ in range(config.n_heads)])
         self.proj = nn.Linear(config.embed_dim, config.embed_dim)
         nn.init.normal_(self.proj.weight, mean=0.0, std=0.02)
         self.dropout = nn.Dropout(config.dropout)
@@ -192,6 +204,89 @@ class MHA(nn.Module):
         out = self.proj(out)
         out = self.dropout(out)
         return out
+
+
+class FusedMHA(nn.Module):
+    """
+    Multi-head attention with all heads fused into batched tensor ops.
+    Computes the same function as NaiveMHA (checked in notebooks/mha_fused.ipynb).
+    """
+    def __init__(self, config):
+        super().__init__()
+        self.config = config
+        self.head_size = config.embed_dim // config.n_heads
+        # Fused attention heads. Instead of 3 * n_heads linear layers that are C x C//n_heads
+        # (a key, query and value layer per head), we get 1 layer that's C x 3C, computing keys,
+        # queries and values for all heads at once.
+        # We then use reshaping, splitting and merging in order to perform
+        # the same mathematical operation as the separate heads.
+        # This is faster because it allows better utilization of the GPU and avoids
+        # the slow looping over the heads in Python.
+        self.qkv = nn.Linear(config.embed_dim, 3 * config.embed_dim, bias=False)
+        self.proj = nn.Linear(config.embed_dim, config.embed_dim)
+        nn.init.normal_(self.qkv.weight, mean=0.0, std=0.02)
+        nn.init.normal_(self.proj.weight, mean=0.0, std=0.02)
+        self.dropout = nn.Dropout(config.dropout)
+
+        self.scale_factor = torch.sqrt(torch.tensor(self.head_size))
+        self.register_buffer('mask', torch.ones((config.context_len, config.context_len)).tril())
+        if config.rotary:
+            # Positions m = 0..context_len-1, along the sequence axis: (1, context_len, 1)
+            m = torch.arange(config.context_len).view(1, config.context_len, 1)
+            # theta_i = 10000^(-2(i-1)/d), one per pair of channels
+            i = torch.arange(self.head_size / 2) # Equal to (i - 1) in the paper
+            theta = 10000 ** (-2 * i / self.head_size)
+            # Repeat so both channels of a pair share an angle: [a, b] -> [a, a, b, b], shape (1, 1, head_size)
+            theta = theta.repeat_interleave(2).view(1, 1, self.head_size)
+            # Angles m * theta_i for every position and channel: (1, context_len, head_size).
+            # They don't depend on the input, so cos/sin are computed once here, in float32
+            # (bf16 loses precision at large positions). Non-persistent: they're derived from
+            # the config, so there's no need to store them in checkpoints.
+            angles = m * theta
+            self.register_buffer('rotary_cos', torch.cos(angles), persistent=False)
+            self.register_buffer('rotary_sin', torch.sin(angles), persistent=False)
+
+    def forward(self, x):
+        B, T, C = x.shape
+        qkv = self.qkv(x) # (B, T, 3C)
+        q, k, v = qkv.split(C, dim=-1) # Each (B, T, C)
+        q = q.view(B, T, self.config.n_heads, self.head_size) # (B, T, n_heads, head_size)
+        q = q.transpose(1, 2) # (B, n_heads, T, head_size)
+        k = k.view(B, T, self.config.n_heads, self.head_size).transpose(1, 2)
+        v = v.view(B, T, self.config.n_heads, self.head_size).transpose(1, 2)
+        # Rest of the stuff broadcasts to the correct shape.
+        if self.config.rotary:
+            k = self._rotary_embedding(k)
+            q = self._rotary_embedding(q)
+        out = q @ k.transpose(-2, -1) / self.scale_factor # (B, n_heads, T, T)
+        # Slice the mask to [:T, :T], otherwise this breaks when a shorter
+        # input than context_len is fed in, such as during generation.
+        out = out.masked_fill(self.mask[:T, :T] == 0, float('-inf'))
+        out = F.softmax(out, dim=-1)
+        out = self.dropout(out)
+        out = out @ v # (B, n_heads, T, head_size)
+        # Reshape back to (B, T, C). This is equivalent to torch.concat()
+        # in the naive implementation.
+        out = out.transpose(1, 2).contiguous().view(B, T, C)
+        # Apply projection layer.
+        out = self.proj(out)
+        out = self.dropout(out)
+        return out
+
+    def _rotary_embedding(self, x):
+        # x is (B, n_heads, T, head_size) here, so take T from the second to last dim
+        T = x.shape[-2]
+        # Match x's device and dtype, so this follows model.to() and works under bf16/autocast
+        x2 = torch.empty_like(x)
+        x2[..., ::2] = -x[..., 1::2]
+        x2[..., 1::2] = x[..., ::2]
+        # Slice to the incoming sequence length, and cast to x's dtype so the
+        # result isn't promoted to float32 (no-op when x is already float32).
+        # (1, T, head_size) broadcasts over the batch and head dims.
+        cos = self.rotary_cos[:, :T].to(x.dtype)
+        sin = self.rotary_sin[:, :T].to(x.dtype)
+        # Apply rotation (equation 34)
+        return x * cos + x2 * sin
 
 
 class FFN(nn.Module):
@@ -220,7 +315,9 @@ class Block(nn.Module):
         # NOTE: Unlike in the original Attention is all you need paper,
         # this decoder only has 1 MHA and 1 FFN. This is because we don't have
         # an encoder, so we drop the cross-attention sublayer that receives encoder data as input.
-        self.mha = MHA(config)
+        # Fused and naive compute the same function, but their weights are laid out
+        # differently, so checkpoints of one don't load into the other.
+        self.mha = FusedMHA(config) if config.fused_attention else NaiveMHA(config)
         self.ln1 = nn.LayerNorm(config.embed_dim)
         self.ffn = FFN(config)
         self.ln2 = nn.LayerNorm(config.embed_dim)
