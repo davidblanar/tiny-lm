@@ -10,6 +10,7 @@ import torch.nn.functional as F
 
 from src.logger import get_logger
 from src.tokenizer.tokenizer import Tokenizer
+from src.training.compile import compile_model
 from src.training.data import get_batch
 from src.training.generate import Generator
 
@@ -282,18 +283,58 @@ class FusedMHA(nn.Module):
         out = self.dropout(out)
         return out
 
+    def decode(self, x, layer_cache, pos):
+        """
+        One decoding step: x is the newest token (B, 1, C), at position pos, a (1,) long tensor.
+        Computes the same as forward(x, layer_cache, start=pos), but with every shape fixed, so it can be
+        torch.compile'd once and reused for every step. forward() slices the cache to :start+T, and with
+        start changing every step, a compiled forward() would keep recompiling.
+        """
+        B, _, C = x.shape
+        qkv = self.qkv(x) # (B, 1, 3C)
+        q, k, v = qkv.split(C, dim=-1) # Each (B, 1, C)
+        q = q.view(B, 1, self.config.n_heads, self.head_size).transpose(1, 2) # (B, n_heads, 1, head_size)
+        k = k.view(B, 1, self.config.n_heads, self.head_size).transpose(1, 2)
+        v = v.view(B, 1, self.config.n_heads, self.head_size).transpose(1, 2)
+        if self.config.rotary:
+            # Indexing with the position tensor, instead of slicing with an int, keeps the shape fixed: (1, 1, head_size)
+            cos = self.rotary_cos[:, pos]
+            sin = self.rotary_sin[:, pos]
+            k = self._rotate(k, cos, sin)
+            q = self._rotate(q, cos, sin)
+        # Write the new key and value at pos. Unlike a slice, index_copy_ takes the position as a tensor.
+        layer_cache.k.index_copy_(2, pos, k)
+        layer_cache.v.index_copy_(2, pos, v)
+        # Attend over the whole cache, all context_len slots, and mask out the ones after pos, which
+        # aren't filled yet. Row pos of the causal mask is exactly that: ones up to pos, zeros after.
+        # Scoring the empty slots too is wasted work, but on the GPU it's cheaper than changing shapes.
+        out = q @ layer_cache.k.transpose(-2, -1) / self.scale_factor # (B, n_heads, 1, context_len)
+        out = out.masked_fill(self.mask[pos] == 0, float('-inf'))
+        out = F.softmax(out, dim=-1)
+        out = self.dropout(out)
+        out = out @ layer_cache.v # (B, n_heads, 1, head_size)
+        out = out.transpose(1, 2).contiguous().view(B, 1, C)
+        out = self.proj(out)
+        out = self.dropout(out)
+        return out
+
     def _rotary_embedding(self, x, start=0):
         # x is (B, n_heads, T, head_size) here, so take T from the second to last dim
         T = x.shape[-2]
+        # Slice to the tokens' positions. (1, T, head_size) broadcasts over the batch and head dims.
+        cos = self.rotary_cos[:, start:start + T]
+        sin = self.rotary_sin[:, start:start + T]
+        return self._rotate(x, cos, sin)
+
+    def _rotate(self, x, cos, sin):
         # Match x's device and dtype, so this follows model.to() and works under bf16/autocast
         x2 = torch.empty_like(x)
         x2[..., ::2] = -x[..., 1::2]
         x2[..., 1::2] = x[..., ::2]
-        # Slice to the tokens' positions, and cast to x's dtype so the
-        # result isn't promoted to float32 (no-op when x is already float32).
-        # (1, T, head_size) broadcasts over the batch and head dims.
-        cos = self.rotary_cos[:, start:start + T].to(x.dtype)
-        sin = self.rotary_sin[:, start:start + T].to(x.dtype)
+        # Cast cos and sin to x's dtype so the result isn't promoted to float32
+        # (no-op when x is already float32)
+        cos = cos.to(x.dtype)
+        sin = sin.to(x.dtype)
         # Apply rotation (equation 34)
         return x * cos + x2 * sin
 
@@ -341,6 +382,14 @@ class Block(nn.Module):
                 raise ValueError('The KV cache requires fused attention (config.fused_attention=True)')
             attn = self.mha(self.ln1(x))
         x = x + attn
+        x = x + self.ffn(self.ln2(x))
+        return x
+
+    def decode(self, x, layer_cache, pos):
+        """One decoding step with fixed shapes, see FusedMHA.decode"""
+        if not isinstance(self.mha, FusedMHA):
+            raise ValueError('The KV cache requires fused attention (config.fused_attention=True)')
+        x = x + self.mha.decode(self.ln1(x), layer_cache, pos)
         x = x + self.ffn(self.ln2(x))
         return x
 
@@ -392,6 +441,23 @@ class Model(nn.Module):
         B, T, C = logits.shape
         logits = logits.view(B * T, C)
         return logits
+
+    def decode(self, x, cache, pos):
+        """
+        One decoding step with fixed shapes, so it can be torch.compile'd (see FusedMHA.decode).
+        x: (B, 1), the newest token, at position pos, a (1,) long tensor. Returns its logits: (B, vocab_size).
+        Unlike forward(), this doesn't advance cache.pos. A compiled function shouldn't change
+        Python state, so the caller advances both pos and cache.pos.
+        """
+        B, _ = x.shape
+        out = self.tok_embed(x) # (B, 1, embed_dim)
+        if not self.config.rotary:
+            out = out + self.pos_embed(pos) # (1, embed_dim) broadcasts over the batch
+        for i, block in enumerate(self.blocks):
+            out = block.decode(out, cache[i], pos) # (B, 1, embed_dim)
+        out = self.ln(out)
+        logits = out @ self.tok_embed.weight.T # (B, 1, vocab_size)
+        return logits.view(B, -1)
 
 
 class WarmupCosineLR(torch.optim.lr_scheduler.LRScheduler):
@@ -514,20 +580,6 @@ def empty_device_cache(device):
         torch.mps.empty_cache()
     elif device.type == 'cuda':
         torch.cuda.empty_cache()
-
-
-def compile_model(model, device):
-    """torch.compile, with a workaround for the MPS (Metal) backend.
-
-    Metal kernels can bind at most 31 buffers. Without a cap, Inductor fuses ops
-    into kernels with more inputs than that on bigger models (e.g. 8 layers x 8
-    heads), and the generated kernel fails to compile with
-    "no 'buffer' resource location available". 24 leaves headroom for the outputs
-    and the error buffer Inductor adds to every kernel.
-    """
-    if device.type == 'mps':
-        torch._inductor.config.max_fusion_unique_io_buffers = 24
-    return torch.compile(model)
 
 
 def count_params(config):

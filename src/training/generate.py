@@ -2,13 +2,28 @@ import torch
 import torch.nn.functional as F
 
 from src.training.cache import KVCache
+from src.training.compile import compile_model
 
 
 class Generator:
-    def __init__(self, config, model, tokenizer):
+    def __init__(self, config, model, tokenizer, compile_decode=True):
         self.config = config
         self.model = model
         self.tokenizer = tokenizer
+        # Whether to torch.compile the decoding step (only used with the KV cache). Compiled once, on first use.
+        self.compile_decode = compile_decode
+        self._decode = None
+
+    def _decode_step(self, model):
+        """Model.decode, compiled on first use if compile_decode is set"""
+        if self._decode is None:
+            if self.compile_decode:
+                param = next(model.parameters())
+                # Model.decode has fixed shapes, so this compiles once and is reused for every step and every call
+                self._decode = compile_model(model.decode, param.device)
+            else:
+                self._decode = model.decode
+        return self._decode
 
     def generate(self, input_, max_len=None, device=None, top_k=None, temperature=1.0, top_p=None):
         assert temperature >= 0, "Temperature must be >= 0"
@@ -21,11 +36,13 @@ class Generator:
             tokens = tokens.to(device)
         # The KV cache is only supported with fused attention. Naive models re-run the whole window every step.
         use_cache = self.config.fused_attention
-        # During training self.model is torch.compile'd. With a cache, the input length and the attended
-        # positions change every step, which would make it recompile over and over, so the cache path
-        # uses the plain model underneath (_orig_mod).
+        # During training self.model is torch.compile'd. Prefill inputs change length from call to call,
+        # which would make it recompile over and over, so the cache path uses the plain model underneath
+        # (_orig_mod). The decoding step is compiled separately, see _decode_step().
         model = getattr(self.model, '_orig_mod', self.model)
         cache = None
+        # Position of the next token, as a tensor for Model.decode. Kept in step with cache.pos.
+        pos = None
         with torch.no_grad():
             while True:
                 if not use_cache:
@@ -44,9 +61,14 @@ class Generator:
                     param = next(model.parameters())
                     cache = KVCache(self.config, batch_size=1, device=param.device, dtype=param.dtype)
                     logits = model(tokens[:, -keep:], cache=cache)
+                    pos = torch.tensor([cache.pos], device=param.device)
                 else:
                     # Decode: only the newest token goes through the model, everything before it is cached
-                    logits = model(tokens[:, -1:], cache=cache)
+                    logits = self._decode_step(model)(tokens[:, -1:], cache, pos)
+                    # Model.decode doesn't advance the position, so we do it here. pos is updated
+                    # in place on the device, so this doesn't wait for the GPU.
+                    pos += 1
+                    cache.pos += 1
                 # We only want to focus on the last prediction in the sequence.
                 # This gives us the probabilities of what comes next after the current
                 # sequence end.
