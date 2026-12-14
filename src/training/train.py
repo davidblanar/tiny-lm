@@ -852,14 +852,41 @@ def train(config, train_config, device, logger=None):
     )
 
 
-def load_model_from_checkpoint(checkpoint_path, device, tokenizer_path=None):
+def naive_to_fused_state_dict(naive_state, config):
+    """Convert a NaiveMHA model state dict into the FusedMHA layout. Same function, different keys
+    (checked in notebooks/mha_fused.ipynb):
+    - per-head query/key/value weights, each (head_size, C), are stacked into one qkv weight (3C, C),
+      ordered [all query heads, all key heads, all value heads], so FusedMHA's split/view gives
+      each head its own slice
+    - the per-head causal masks become one mask per layer
+    Everything outside attention keeps its key."""
+    fused_state = {k: v for k, v in naive_state.items() if '.mha.heads.' not in k}
+    for b in range(config.n_layers):
+        prefix = f'blocks.{b}.mha'
+        qkv = []
+        for name in ('query', 'key', 'value'):
+            qkv.extend(naive_state[f'{prefix}.heads.{h}.{name}.weight'] for h in range(config.n_heads))
+        fused_state[f'{prefix}.qkv.weight'] = torch.cat(qkv, dim=0)
+        # Derived from the config, so take it from any head instead of rebuilding it
+        fused_state[f'{prefix}.mask'] = naive_state[f'{prefix}.heads.0.mask']
+    return fused_state
+
+
+def load_model_from_checkpoint(checkpoint_path, device, tokenizer_path=None, fused_attention=None):
     """Load a (non-compiled) model in eval mode from a checkpoint.
+    fused_attention: None keeps the checkpoint's attention. True loads a naive checkpoint into a
+    FusedMHA model (e.g. to use the KV cache), converting its weights with naive_to_fused_state_dict.
     Returns (model, config, tokenizer)."""
     state = torch.load(checkpoint_path, map_location=device)
     config = Config(**state['config'])
+    model_state = {k.removeprefix('_orig_mod.'): v for k, v in state['model'].items()}
+    if fused_attention is not None and fused_attention != config.fused_attention:
+        if not fused_attention:
+            raise ValueError('Converting a fused checkpoint to naive attention is not supported')
+        model_state = naive_to_fused_state_dict(model_state, config)
+        config = replace(config, fused_attention=True)
     tokenizer = Tokenizer.load(tokenizer_path or TrainConfig.tokenizer_path)
     model = Model(config, device).to(device)
-    model_state = {k.removeprefix('_orig_mod.'): v for k, v in state['model'].items()}
     model.load_state_dict(model_state)
     model.eval()
     return model, config, tokenizer
