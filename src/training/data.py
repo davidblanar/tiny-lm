@@ -105,3 +105,9 @@ class Sampler:
                 xs = xs.to(self.device)
                 ys = ys.to(self.device)
             yield xs, ys
+
+
+def open_memmaps(train_config):
+    train_fp = np.memmap(train_config.train_data_path, dtype=np.uint16, mode='r')
+    val_fp = np.memmap(train_config.val_data_path, dtype=np.uint16, mode='r')
+    return train_fp, val_fp
