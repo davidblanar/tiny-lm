@@ -72,7 +72,8 @@ def train_step(model, optimizer, scheduler, x, y, grad_clip):
     # Norm is the norm before clipping the gradients
     norm = torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=grad_clip)
     optimizer.step()
-    scheduler.step()
+    if scheduler is not None:
+        scheduler.step()
     return loss.detach(), norm
 
 
