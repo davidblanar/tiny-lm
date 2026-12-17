@@ -55,3 +55,17 @@ class LoRALinearQV(nn.Module):
         out_k = torch.zeros_like(out_q)
         out = torch.concat([out_q, out_k, out_v], dim=-1)
         return self.base(x) + (self.alpha / self.rank) * out
+
+    @torch.no_grad
+    def get_merged_layer(self):
+        """Fold the adapters into the base weight: a plain nn.Linear with W' = W + (alpha/rank) * [B_q A_q; 0; B_v A_v]"""
+        assert self.base.bias is None, 'Merging assumes a qkv layer without bias'
+        delta_Wq = (self.alpha / self.rank) * self.B_q.weight @ self.A_q.weight
+        delta_Wv = (self.alpha / self.rank) * self.B_v.weight @ self.A_v.weight
+        delta_Wk = torch.zeros_like(delta_Wq)
+        delta_W = torch.concat([delta_Wq, delta_Wk, delta_Wv], dim=0)
+        layer = nn.Linear(in_features=self.base.in_features, out_features=self.base.out_features, bias=False,
+                          device=self.base.weight.device, dtype=self.base.weight.dtype)
+        layer.weight.copy_(self.base.weight + delta_W)
+        layer.requires_grad_(False)
+        return layer
