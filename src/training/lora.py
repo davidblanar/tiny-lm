@@ -1,5 +1,10 @@
+from pathlib import Path
+
 import torch
 from torch import nn
+
+from src.training.checkpoint import load_model_from_checkpoint
+from src.training.config import DATA_DIR
 
 
 class LoRALinear(nn.Module):
@@ -69,3 +74,68 @@ class LoRALinearQV(nn.Module):
         layer.weight.copy_(self.base.weight + delta_W)
         layer.requires_grad_(False)
         return layer
+
+
+def inject_lora_qv(model, rank, alpha):
+    """Freeze the model and wrap every block's fused qkv layer in LoRALinearQV. Changes the model in place.
+    The new adapters are created on the CPU: move the model to its device afterwards."""
+    model.requires_grad_(False)
+    for block in model.blocks:
+        block.mha.qkv = LoRALinearQV(block.mha.qkv, rank=rank, alpha=alpha)
+    return model
+
+
+def lora_state_dict(model):
+    """Only the adapter weights of a LoRA-injected model, as CPU copies: {name: tensor}.
+    Taken from the LoRA modules rather than from requires_grad, so it doesn't depend on what is frozen.
+    Works on a compiled model too: the '_orig_mod.' prefix is stripped."""
+    adapters = {}
+    for module_name, module in model.named_modules():
+        if not isinstance(module, (LoRALinear, LoRALinearQV)):
+            continue
+        for param_name, param in module.named_parameters():
+            if param_name.startswith('base.'):
+                continue
+            name = f'{module_name}.{param_name}'.removeprefix('_orig_mod.')
+            adapters[name] = param.detach().cpu().clone()
+    return adapters
+
+
+def save_lora_adapters(model, path, rank, alpha, base_checkpoint_path, **extra):
+    """Save only the adapters, with what's needed to rebuild the model: rank, alpha and the base checkpoint.
+    The base path is stored relative to DATA_DIR when it's inside it, so the file doesn't depend on the
+    current directory. extra: anything else worth keeping (step, val_loss, ...)."""
+    base_checkpoint_path = Path(base_checkpoint_path).resolve()
+    if base_checkpoint_path.is_relative_to(DATA_DIR.resolve()):
+        base_checkpoint_path = base_checkpoint_path.relative_to(DATA_DIR.resolve())
+    torch.save({
+        'adapters': lora_state_dict(model),
+        'variant': 'qv',
+        'rank': rank,
+        'alpha': alpha,
+        'base_checkpoint': str(base_checkpoint_path),
+        **extra,
+    }, path)
+
+
+def load_lora_model(path, device):
+    """Rebuild a LoRA model from an adapter file: load its base checkpoint (as FusedMHA), inject LoRALinearQV
+    with the saved rank and alpha, and load the adapters. Returns (model, config, tokenizer, state), in eval mode.
+    Raises if any adapter is missing from the file or the file has keys the model doesn't know, because
+    load_state_dict(strict=False) would otherwise skip them silently and leave B = 0 (= the base model)."""
+    state = torch.load(path, map_location='cpu')
+    assert state['variant'] == 'qv', f"Unsupported LoRA variant {state['variant']!r}"
+    base_checkpoint_path = Path(state['base_checkpoint'])
+    if not base_checkpoint_path.is_absolute():
+        base_checkpoint_path = DATA_DIR / base_checkpoint_path
+    model, config, tokenizer = load_model_from_checkpoint(base_checkpoint_path, device, fused_attention=True)
+    inject_lora_qv(model, state['rank'], state['alpha'])
+    result = model.load_state_dict(state['adapters'], strict=False)
+    if result.unexpected_keys:
+        raise ValueError(f'Adapter file has keys the model does not: {result.unexpected_keys}')
+    missing_adapters = [k for k in result.missing_keys if k in lora_state_dict(model)]
+    if missing_adapters:
+        raise ValueError(f'Adapters missing from the file: {missing_adapters}')
+    model = model.to(device)
+    model.eval()
+    return model, config, tokenizer, state
